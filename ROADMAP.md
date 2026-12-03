@@ -21,3 +21,9 @@ This roadmap describes intended milestones, not completed features.
 - **v1.0:** Stable local product with documented compatibility, security posture, and repeatable release process.
 
 A milestone is not complete because its scaffold or UI exists. It is complete when its behavior, tests, resource limits, and documentation satisfy the exit criteria.
+
+## Verified milestone status
+
+- **M0–M5 (including M5.1, M5.1.1, and M5.2):** Implemented and verified.
+- **M6 (Desktop MVP):** Pending Rust/Cargo and Tauri v2 prerequisites.
+- **M7 (Hardening and extensions):** Planned.

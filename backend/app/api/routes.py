@@ -14,10 +14,10 @@ from cloudlog_engine.parsers import (
     JSONLinesParser,
     NginxCombinedParser,
 )
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, Request, UploadFile
 from sqlalchemy import func, select
 
-from app.core.config import MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_DIR
+from app.core.config import MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_DIR, AppSettings
 from app.core.database import build_session_factory, session_scope
 from app.main_state import engine
 from app.models import AnalysisJob, FindingRecord, LogEvent
@@ -107,16 +107,31 @@ def _finding_dict(finding: FindingRecord) -> dict:
     }
 
 
-def _process_upload(job_id: str, path: str, parser_name: str) -> None:
+def _session_factory(request: Request | None = None):
+    if request is not None:
+        app_factory = getattr(request.app.state, "session_factory", None)
+        if app_factory is not None:
+            return app_factory
+    return SessionFactory
+
+
+def _process_upload(
+    job_id: str,
+    path: str,
+    parser_name: str,
+    *,
+    session_factory=None,
+) -> None:
     """Process one saved upload outside the HTTP request lifecycle."""
     source_path = Path(path)
+    factory = session_factory or SessionFactory
     try:
         parser_type = PARSERS[parser_name]
         parser = parser_type(source_name=source_path.name)
         input_records = 0
         issue_count = 0
 
-        with session_scope(SessionFactory) as session:
+        with session_scope(factory) as session:
             transition_job(session, job_id, "running")
 
             def stream_results():
@@ -164,7 +179,7 @@ def _process_upload(job_id: str, path: str, parser_name: str) -> None:
     except Exception:
         logger.exception("Analysis job %s failed", job_id)
         try:
-            with session_scope(SessionFactory) as session:
+            with session_scope(factory) as session:
                 job = session.get(AnalysisJob, job_id)
                 if job is not None and job.status in {"queued", "running"}:
                     transition_job(
@@ -186,6 +201,7 @@ def health():
 
 @router.post("/jobs/upload", status_code=202)
 async def upload_log(
+    request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     format: str = Query(..., pattern="^(apache|nginx|jsonl)$"),
@@ -194,15 +210,20 @@ async def upload_log(
     if not original_name or original_name in {".", ".."}:
         raise HTTPException(400, "A valid filename is required")
 
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    destination = UPLOAD_DIR / f"{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}_{original_name}"
+    app_settings: AppSettings | None = getattr(request.app.state, "settings", None)
+    upload_dir = app_settings.upload_dir if app_settings else UPLOAD_DIR
+    max_upload_bytes = app_settings.max_upload_bytes if app_settings else MAX_UPLOAD_BYTES
+    chunk_bytes = app_settings.upload_chunk_bytes if app_settings else UPLOAD_CHUNK_BYTES
+
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    destination = upload_dir / f"{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}_{original_name}"
 
     total = 0
     try:
         with destination.open("xb") as output:
-            while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+            while chunk := await file.read(chunk_bytes):
                 total += len(chunk)
-                if total > MAX_UPLOAD_BYTES:
+                if total > max_upload_bytes:
                     raise HTTPException(413, "Upload exceeds the configured size limit")
                 output.write(chunk)
     except Exception:
@@ -215,21 +236,28 @@ async def upload_log(
         destination.unlink(missing_ok=True)
         raise HTTPException(400, "The uploaded file is empty")
 
+    session_factory = _session_factory(request)
     try:
-        with session_scope(SessionFactory) as session:
+        with session_scope(session_factory) as session:
             job = create_job(session, original_name)
             job_id = job.job_id
     except Exception:
         destination.unlink(missing_ok=True)
         raise
 
-    background_tasks.add_task(_process_upload, job_id, str(destination), format)
+    background_tasks.add_task(
+        _process_upload,
+        job_id,
+        str(destination),
+        format,
+        session_factory=session_factory,
+    )
     return {"job_id": job_id, "status": "queued", "filename": original_name}
 
 
 @router.get("/dashboard/summary")
-def dashboard_summary():
-    with SessionFactory() as session:
+def dashboard_summary(request: Request):
+    with _session_factory(request)() as session:
         total_jobs = session.scalar(select(func.count()).select_from(AnalysisJob)) or 0
         total_events = session.scalar(select(func.count()).select_from(LogEvent)) or 0
         total_findings = session.scalar(select(func.count()).select_from(FindingRecord)) or 0
@@ -258,8 +286,8 @@ def dashboard_summary():
 
 
 @router.get("/jobs")
-def get_jobs(limit: int = Query(50, ge=1, le=200)):
-    with SessionFactory() as session:
+def get_jobs(request: Request, limit: int = Query(50, ge=1, le=200)):
+    with _session_factory(request)() as session:
         jobs = session.scalars(
             select(AnalysisJob).order_by(AnalysisJob.created_at.desc()).limit(limit)
         ).all()
@@ -267,12 +295,12 @@ def get_jobs(limit: int = Query(50, ge=1, le=200)):
 
 
 @router.get("/jobs/{job_id}")
-def get_job(job_id: str):
+def get_job(request: Request, job_id: str):
     try:
         UUID(job_id)
     except ValueError:
         raise HTTPException(400, "Invalid job ID") from None
-    with SessionFactory() as session:
+    with _session_factory(request)() as session:
         job = session.get(AnalysisJob, job_id)
         if job is None:
             raise HTTPException(404, "Analysis job not found")
@@ -281,11 +309,12 @@ def get_job(job_id: str):
 
 @router.get("/jobs/{job_id}/events")
 def get_events(
+    request: Request,
     job_id: str,
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
-    with SessionFactory() as session:
+    with _session_factory(request)() as session:
         if session.get(AnalysisJob, job_id) is None:
             raise HTTPException(404, "Analysis job not found")
         items = list_job_events(session, job_id, limit=limit, offset=offset)
@@ -294,11 +323,12 @@ def get_events(
 
 @router.get("/jobs/{job_id}/findings")
 def get_findings(
+    request: Request,
     job_id: str,
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
-    with SessionFactory() as session:
+    with _session_factory(request)() as session:
         if session.get(AnalysisJob, job_id) is None:
             raise HTTPException(404, "Analysis job not found")
         items = list_job_findings(session, job_id, limit=limit, offset=offset)
@@ -306,8 +336,8 @@ def get_findings(
 
 
 @router.get("/findings")
-def all_findings(limit: int = Query(100, ge=1, le=500)):
-    with SessionFactory() as session:
+def all_findings(request: Request, limit: int = Query(100, ge=1, le=500)):
+    with _session_factory(request)() as session:
         items = session.scalars(
             select(FindingRecord).order_by(FindingRecord.created_at.desc()).limit(limit)
         ).all()

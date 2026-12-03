@@ -1,74 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import ReactDOM from 'react-dom/client';
+import {
+  apiClient,
+  type Event,
+  type Finding,
+  type Job,
+  type LogFormat,
+  type Summary,
+} from './services/api';
 import './styles.css';
 
-const API = '/api/v1';
-
-type Job = {
-  job_id: string;
-  source_name: string;
-  status: string;
-  created_at: string | null;
-  started_at: string | null;
-  finished_at: string | null;
-  input_records: number;
-  parsed_events: number;
-  issue_count: number;
-  finding_count: number;
-  error_code: string | null;
-};
-
-type Finding = {
-  finding_id: string;
-  job_id: string;
-  rule_id: string;
-  rule_version: string;
-  title: string;
-  description: string;
-  severity: string;
-  subject: string;
-  window_start: string | null;
-  window_end: string | null;
-  threshold: number;
-  observed_value: number;
-  evidence: { event_id: string; timestamp: string | null }[];
-};
-
-type Event = {
-  event_id: string;
-  timestamp: string | null;
-  event_type: string;
-  severity: string;
-  source_name: string;
-  source_format: string;
-  host: string | null;
-  client_ip: string | null;
-  user: string | null;
-  http_method: string | null;
-  http_target: string | null;
-  http_status: number | null;
-  auth_outcome: string | null;
-};
-
-type Summary = {
-  total_jobs: number;
-  total_events: number;
-  total_findings: number;
-  completed_jobs: number;
-  severity_breakdown: Record<string, number>;
-  recent_jobs: Job[];
-};
-
 type Section = 'overview' | 'jobs' | 'findings' | 'events';
-
-async function api<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API}${path}`, options);
-  if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    throw new Error(body?.detail || `Request failed (${response.status})`);
-  }
-  return response.json() as Promise<T>;
-}
 
 function formatDate(value: string | null) {
   if (!value) return '—';
@@ -122,7 +64,7 @@ function App() {
   const [health, setHealth] = useState('checking');
   const [uploading, setUploading] = useState(false);
   const [file, setFile] = useState<File | null>(null);
-  const [format, setFormat] = useState('apache');
+  const [format, setFormat] = useState<LogFormat>('apache');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('all');
@@ -130,21 +72,25 @@ function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [nextSummary, nextJobs, nextFindings] = await Promise.all([
-        api<Summary>('/dashboard/summary'),
-        api<{ items: Job[] }>('/jobs?limit=100'),
-        api<{ items: Finding[] }>('/findings?limit=200'),
+      const [nextSummary, nextJobs, nextFindings, nextEvents] = await Promise.all([
+        apiClient.getDashboardSummary(),
+        apiClient.listJobs(100),
+        apiClient.listFindings(200),
+        selectedJob ? apiClient.listJobEvents(selectedJob, 200) : Promise.resolve(null),
       ]);
       setSummary(nextSummary);
       setJobs(nextJobs.items);
       setFindings(nextFindings.items);
+      if (nextEvents) {
+        setEvents(nextEvents.items);
+      }
       setHealth('online');
       setError('');
     } catch (err) {
       setHealth('offline');
       setError(err instanceof Error ? err.message : 'Unable to connect to API');
     }
-  }, []);
+  }, [selectedJob]);
 
   useEffect(() => {
     void refresh();
@@ -159,8 +105,8 @@ function App() {
     }
     let active = true;
     Promise.all([
-      api<{ items: Event[] }>(`/jobs/${selectedJob}/events?limit=200`),
-      api<{ items: Finding[] }>(`/jobs/${selectedJob}/findings?limit=200`),
+      apiClient.listJobEvents(selectedJob, 200),
+      apiClient.listJobFindings(selectedJob, 200),
     ])
       .then(([eventResult, findingResult]) => {
         if (active) {
@@ -187,12 +133,7 @@ function App() {
     setError('');
     setMessage('');
     try {
-      const body = new FormData();
-      body.append('file', file);
-      const result = await api<{ job_id: string; status: string; filename: string }>(
-        `/jobs/upload?format=${format}`,
-        { method: 'POST', body },
-      );
+      const result = await apiClient.uploadLog(file, format);
       setSelectedJob(result.job_id);
       setSection('jobs');
       setMessage(`Analysis queued successfully for ${result.filename}. Job ${shortId(result.job_id)}.`);
@@ -324,7 +265,7 @@ function App() {
                     </label>
                     <div className="form-row">
                       <label className="field-label" htmlFor="format">LOG FORMAT</label>
-                      <select id="format" value={format} onChange={(event) => setFormat(event.target.value)}>
+                      <select id="format" value={format} onChange={(event) => setFormat(event.target.value as LogFormat)}>
                         <option value="apache">Apache Combined Access</option>
                         <option value="nginx">Nginx Combined Access</option>
                         <option value="jsonl">JSON Lines (JSONL)</option>

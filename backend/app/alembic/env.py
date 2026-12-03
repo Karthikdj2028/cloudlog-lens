@@ -11,10 +11,11 @@ from app.models import Base
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
-config.set_main_option(
-    "sqlalchemy.url",
-    os.environ.get("CLOUDLOG_DATABASE_URL", config.get_main_option("sqlalchemy.url")),
-)
+if not config.attributes.get("cloudlog_url_authoritative"):
+    config.set_main_option(
+        "sqlalchemy.url",
+        os.environ.get("CLOUDLOG_DATABASE_URL", config.get_main_option("sqlalchemy.url")),
+    )
 target_metadata = Base.metadata
 
 

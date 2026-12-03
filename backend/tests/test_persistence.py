@@ -8,6 +8,7 @@ from cloudlog_engine.schema.events import (
     AuthenticationInfo,
     AuthOutcome,
     CanonicalEvent,
+    HTTPInfo,
     SourceInfo,
 )
 from sqlalchemy import select
@@ -119,3 +120,99 @@ def test_evidence_foreign_key_is_persisted(session_factory):
         persist_findings(session, job.job_id, (finding,))
         evidence = session.scalars(select(FindingEvidenceRecord)).all()
         assert evidence[0].event_id == event.event_id
+
+
+def test_persist_findings_identical_metadata_distinct_evidence_in_same_job(session_factory):
+    timestamp = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    ev1 = CanonicalEvent(
+        timestamp=timestamp,
+        source=SourceInfo(name="synthetic", format="test"),
+        event_id="30000000-0000-4000-8000-000000000001",
+        event_type="http.access",
+        client_ip="192.0.2.10",
+        http=HTTPInfo(method="GET", target="/.env", status_code=200),
+    )
+    ev2 = CanonicalEvent(
+        timestamp=timestamp,
+        source=SourceInfo(name="synthetic", format="test"),
+        event_id="30000000-0000-4000-8000-000000000002",
+        event_type="http.access",
+        client_ip="192.0.2.10",
+        http=HTTPInfo(method="GET", target="/.env", status_code=200),
+    )
+    findings = run_detections([ev1, ev2])
+    assert len(findings) == 2
+    assert findings[0].rule_id == "web.environment-file-probe"
+    assert findings[1].rule_id == "web.environment-file-probe"
+    assert findings[0].subject == findings[1].subject
+    assert findings[0].window_start == findings[1].window_start
+    assert findings[0].finding_id != findings[1].finding_id
+
+    with session_scope(session_factory) as session:
+        job = create_job(session, "suspicious.log")
+        transition_job(session, job.job_id, "running")
+        persist_events(session, job.job_id, [ev1, ev2])
+        persisted_count = persist_findings(session, job.job_id, findings)
+        assert persisted_count == 2
+        assert job.finding_count == 2
+        job_id = job.job_id
+
+    with session_factory() as session:
+        stored_findings = list_job_findings(session, job_id)
+        assert len(stored_findings) == 2
+        assert stored_findings[0].finding_id != stored_findings[1].finding_id
+        assert {f.finding_id for f in stored_findings} == {f.finding_id for f in findings}
+        evidence_records = session.scalars(select(FindingEvidenceRecord)).all()
+        assert len(evidence_records) == 2
+        assert {e.event_id for e in evidence_records} == {ev1.event_id, ev2.event_id}
+
+
+def test_repeated_analysis_jobs_do_not_collide_on_finding_ids(session_factory):
+    timestamp = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    ev_job1 = CanonicalEvent(
+        timestamp=timestamp,
+        source=SourceInfo(name="synthetic", format="test"),
+        event_id="40000000-0000-4000-8000-000000000001",
+        event_type="http.access",
+        client_ip="192.0.2.10",
+        http=HTTPInfo(method="GET", target="/.env", status_code=200),
+    )
+    ev_job2 = CanonicalEvent(
+        timestamp=timestamp,
+        source=SourceInfo(name="synthetic", format="test"),
+        event_id="40000000-0000-4000-8000-000000000002",
+        event_type="http.access",
+        client_ip="192.0.2.10",
+        http=HTTPInfo(method="GET", target="/.env", status_code=200),
+    )
+    findings_1 = run_detections([ev_job1])
+    findings_2 = run_detections([ev_job2])
+    assert len(findings_1) == 1
+    assert len(findings_2) == 1
+    assert findings_1[0].finding_id != findings_2[0].finding_id
+
+    with session_scope(session_factory) as session:
+        job1 = create_job(session, "run1.log")
+        transition_job(session, job1.job_id, "running")
+        persist_events(session, job1.job_id, [ev_job1])
+        assert persist_findings(session, job1.job_id, findings_1) == 1
+        assert job1.finding_count == 1
+        job1_id = job1.job_id
+
+    with session_scope(session_factory) as session:
+        job2 = create_job(session, "run2.log")
+        transition_job(session, job2.job_id, "running")
+        persist_events(session, job2.job_id, [ev_job2])
+        assert persist_findings(session, job2.job_id, findings_2) == 1
+        assert job2.finding_count == 1
+        job2_id = job2.job_id
+
+    with session_factory() as session:
+        job1_findings = list_job_findings(session, job1_id)
+        job2_findings = list_job_findings(session, job2_id)
+        assert len(job1_findings) == 1
+        assert len(job2_findings) == 1
+        assert job1_findings[0].finding_id == findings_1[0].finding_id
+        assert job2_findings[0].finding_id == findings_2[0].finding_id
+        assert job1_findings[0].evidence[0].event_id == ev_job1.event_id
+        assert job2_findings[0].evidence[0].event_id == ev_job2.event_id

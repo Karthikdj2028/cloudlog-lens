@@ -95,6 +95,11 @@ class Finding:
             raise ValueError("finding values must satisfy the configured threshold")
         if not self.rule_id or not self.rule_version or not self.evidence:
             raise ValueError("finding requires rule metadata and at least one evidence item")
+        seen_ids: set[str] = set()
+        for item in self.evidence:
+            if item.event_id in seen_ids:
+                raise ValueError(f"duplicate evidence event_id: {item.event_id}")
+            seen_ids.add(item.event_id)
         object.__setattr__(self, "severity", FindingSeverity(self.severity))
 
     @classmethod
@@ -113,7 +118,7 @@ class Finding:
         observed_value: int,
         evidence: tuple[DetectionEvidence, ...],
     ) -> Finding:
-        """Build a stable ID from the rule, subject, and window."""
+        """Build a stable ID from the rule, subject, window, and canonical evidence."""
         if (
             window_start.tzinfo is None
             or window_start.utcoffset() is None
@@ -121,9 +126,20 @@ class Finding:
             or window_end.utcoffset() is None
         ):
             raise ValueError("finding windows must be timezone-aware")
+        if not evidence:
+            raise ValueError("finding requires at least one evidence item")
         start_utc = window_start.astimezone(UTC)
         end_utc = window_end.astimezone(UTC)
-        identity = "|".join((rule_id, subject, start_utc.isoformat(), end_utc.isoformat()))
+        seen_event_ids: set[str] = set()
+        deduped_evidence: list[DetectionEvidence] = []
+        for item in evidence:
+            if item.event_id not in seen_event_ids:
+                seen_event_ids.add(item.event_id)
+                deduped_evidence.append(item)
+        sorted_evidence_ids = ",".join(sorted(seen_event_ids))
+        identity = "|".join(
+            (rule_id, subject, start_utc.isoformat(), end_utc.isoformat(), sorted_evidence_ids)
+        )
         return cls(
             finding_id=str(uuid5(_FINDING_NAMESPACE, identity)),
             rule_id=rule_id,
@@ -136,5 +152,5 @@ class Finding:
             window_end=end_utc,
             threshold=threshold,
             observed_value=observed_value,
-            evidence=evidence,
+            evidence=tuple(deduped_evidence),
         )

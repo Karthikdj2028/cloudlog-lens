@@ -8,6 +8,7 @@ from cloudlog_engine.schema.events import (
     AuthenticationInfo,
     AuthOutcome,
     CanonicalEvent,
+    HTTPInfo,
     SourceInfo,
 )
 
@@ -66,3 +67,40 @@ def test_streaming_service_rejects_invalid_batch_size(session_factory):
         transition_job(session, job.job_id, "running")
         with pytest.raises(ValueError):
             persist_and_detect_events(session, job.job_id, [], batch_size=0)
+
+
+def test_persist_and_detect_events_handles_same_timestamp_probe_events_without_collision(
+    session_factory,
+):
+    timestamp = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    source = [
+        CanonicalEvent(
+            timestamp=timestamp,
+            source=SourceInfo(name="stream", format="test"),
+            event_id=f"20000000-0000-4000-8000-{i:012d}",
+            event_type="http.access",
+            client_ip="198.51.100.7",
+            http=HTTPInfo(method="GET", target="/.env", status_code=200),
+        )
+        for i in range(1, 4)
+    ]
+    with session_scope(session_factory) as session:
+        job = create_job(session, "probe.log")
+        transition_job(session, job.job_id, "running")
+        result = persist_and_detect_events(
+            session,
+            job.job_id,
+            source,
+            detection_config=DetectionConfig(),
+            batch_size=2,
+        )
+        assert result.persisted_events == 3
+        assert len(result.findings) == 3
+        assert len({f.finding_id for f in result.findings}) == 3
+        job_id = job.job_id
+
+    with session_factory() as session:
+        findings = list_job_findings(session, job_id)
+        assert len(findings) == 3
+        assert len({f.finding_id for f in findings}) == 3
+        assert all(f.rule_id == "web.environment-file-probe" for f in findings)

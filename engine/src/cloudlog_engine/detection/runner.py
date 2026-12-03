@@ -58,7 +58,9 @@ class DetectionAccumulator:
                 raise ValueError("detection group limit exceeded")
             bucket = self._groups[key] = _Bucket()
         bucket.count += 1
-        if len(bucket.evidence) < self.config.max_evidence_per_finding:
+        if len(bucket.evidence) < self.config.max_evidence_per_finding and not any(
+            item.event_id == event.event_id for item in bucket.evidence
+        ):
             bucket.evidence.append(DetectionEvidence(event.event_id, event.timestamp))
 
     def add(self, event: CanonicalEvent) -> None:

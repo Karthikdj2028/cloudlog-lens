@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect
@@ -8,8 +10,11 @@ from sqlalchemy import create_engine, inspect
 def test_initial_migration_creates_all_persistence_tables(tmp_path, monkeypatch):
     monkeypatch.delenv("CLOUDLOG_DATABASE_URL", raising=False)
     database_path = tmp_path / "migration-test.sqlite"
-    config = Config("alembic.ini")
+
+    alembic_ini = Path(__file__).resolve().parents[1] / "alembic.ini"
+    config = Config(str(alembic_ini))
     config.set_main_option("sqlalchemy.url", f"sqlite:///{database_path.as_posix()}")
+
     command.upgrade(config, "head")
 
     engine = create_engine(f"sqlite:///{database_path.as_posix()}")

@@ -4,7 +4,14 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from cloudlog_engine.detection import DetectionConfig, FindingSeverity, run_detections
+from cloudlog_engine.detection import (
+    DetectionAccumulator,
+    DetectionConfig,
+    DetectionEvidence,
+    Finding,
+    FindingSeverity,
+    run_detections,
+)
 from cloudlog_engine.schema.events import (
     AuthenticationInfo,
     AuthOutcome,
@@ -131,3 +138,142 @@ def test_detection_group_limit_is_enforced():
     events = [make_event(i, ip=f"192.0.2.{i}") for i in range(1, 4)]
     with pytest.raises(ValueError, match="group limit"):
         run_detections(events, DetectionConfig(max_groups=2))
+
+
+def test_suspicious_url_same_ip_and_timestamp_different_event_ids_produce_distinct_finding_ids():
+    event1 = make_event(1, seconds=0, target="/.env")
+    event2 = make_event(2, seconds=0, target="/.env")
+    findings = run_detections([event1, event2])
+    assert len(findings) == 2
+    assert findings[0].rule_id == "web.environment-file-probe"
+    assert findings[1].rule_id == "web.environment-file-probe"
+    assert findings[0].subject == findings[1].subject
+    assert findings[0].window_start == findings[1].window_start
+    assert findings[0].finding_id != findings[1].finding_id
+
+
+def test_reprocessing_same_canonical_events_produces_identical_finding_ids():
+    events = [
+        make_event(1, seconds=0, target="/.env"),
+        make_event(
+            2,
+            seconds=10,
+            event_type="auth.failure",
+            auth=AuthenticationInfo(outcome=AuthOutcome.FAILURE, account="analyst"),
+        ),
+        make_event(
+            3,
+            seconds=20,
+            event_type="auth.failure",
+            auth=AuthenticationInfo(outcome=AuthOutcome.FAILURE, account="analyst"),
+        ),
+    ]
+    config = DetectionConfig(failed_login_threshold=2)
+    run_1 = run_detections(events, config)
+    run_2 = run_detections(events, config)
+    assert len(run_1) >= 2
+    assert [f.finding_id for f in run_1] == [f.finding_id for f in run_2]
+
+
+def test_evidence_reordering_does_not_change_generated_finding_id():
+    ev1 = DetectionEvidence("00000000-0000-4000-8000-000000000001", BASE)
+    ev2 = DetectionEvidence("00000000-0000-4000-8000-000000000002", BASE + timedelta(seconds=1))
+    finding_a = Finding.build(
+        rule_id="test.rule",
+        rule_version="1.0.0",
+        title="Test",
+        description="Test description",
+        severity=FindingSeverity.LOW,
+        subject="ip=192.0.2.10",
+        window_start=BASE,
+        window_end=BASE + timedelta(seconds=60),
+        threshold=2,
+        observed_value=2,
+        evidence=(ev1, ev2),
+    )
+    finding_b = Finding.build(
+        rule_id="test.rule",
+        rule_version="1.0.0",
+        title="Test",
+        description="Test description",
+        severity=FindingSeverity.LOW,
+        subject="ip=192.0.2.10",
+        window_start=BASE,
+        window_end=BASE + timedelta(seconds=60),
+        threshold=2,
+        observed_value=2,
+        evidence=(ev2, ev1),
+    )
+    assert finding_a.finding_id == finding_b.finding_id
+
+
+def test_aggregate_detections_remain_deterministic():
+    events = [
+        make_event(i, seconds=i * 5, status=500, event_type="http.access") for i in range(1, 6)
+    ] + [
+        make_event(
+            10 + i,
+            seconds=i * 5,
+            event_type="auth.failure",
+            auth=AuthenticationInfo(outcome=AuthOutcome.FAILURE, account="user1"),
+        )
+        for i in range(1, 4)
+    ]
+    config = DetectionConfig(
+        server_error_threshold=3,
+        request_rate_threshold=3,
+        failed_login_threshold=3,
+    )
+    first_run = run_detections(events, config)
+    second_run = run_detections(events, config)
+    assert len(first_run) == 3
+    assert {f.rule_id for f in first_run} == {
+        "auth.repeated_failures",
+        "http.server_error_burst",
+        "traffic.high_request_rate",
+    }
+    assert first_run == second_run
+
+
+def test_duplicate_evidence_event_is_not_duplicated_in_finding():
+    ev = DetectionEvidence("00000000-0000-4000-8000-000000000001", BASE)
+    finding = Finding.build(
+        rule_id="test.rule",
+        rule_version="1.0.0",
+        title="Test",
+        description="Test description",
+        severity=FindingSeverity.LOW,
+        subject="ip=192.0.2.10",
+        window_start=BASE,
+        window_end=BASE + timedelta(seconds=60),
+        threshold=1,
+        observed_value=1,
+        evidence=(ev, ev),
+    )
+    assert len(finding.evidence) == 1
+    assert finding.evidence[0] == ev
+
+    with pytest.raises(ValueError, match="duplicate evidence"):
+        Finding(
+            finding_id="00000000-0000-4000-8000-000000000099",
+            rule_id="test.rule",
+            rule_version="1.0.0",
+            title="Test",
+            description="Test description",
+            severity=FindingSeverity.LOW,
+            subject="ip=192.0.2.10",
+            window_start=BASE,
+            window_end=BASE + timedelta(seconds=60),
+            threshold=1,
+            observed_value=1,
+            evidence=(ev, ev),
+        )
+
+    event = make_event(1, seconds=0, status=500)
+    accumulator = DetectionAccumulator(
+        DetectionConfig(server_error_threshold=1, max_evidence_per_finding=5)
+    )
+    accumulator.add(event)
+    accumulator._add("http.server_error_burst", "ip=192.0.2.10", BASE, event)
+    (f,) = [f for f in accumulator.finish() if f.rule_id == "http.server_error_burst"]
+    assert len(f.evidence) == 1

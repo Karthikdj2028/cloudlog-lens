@@ -16,6 +16,7 @@ from .repository import persist_events, persist_findings
 class AnalysisSummary:
     persisted_events: int
     findings: tuple[Finding, ...]
+    duplicate_event_ids: int = 0
 
 
 def persist_and_detect_events(
@@ -36,9 +37,17 @@ def persist_and_detect_events(
         raise ValueError("batch_size must be between 1 and 5000")
 
     detector = DetectionAccumulator(detection_config)
+    seen_event_ids: set[str] = set()
     batch: list[CanonicalEvent] = []
     persisted = 0
+    duplicate_event_ids = 0
     for event in events:
+        if not isinstance(event, CanonicalEvent):
+            raise TypeError("events must contain CanonicalEvent instances")
+        if event.event_id in seen_event_ids:
+            duplicate_event_ids += 1
+            continue
+        seen_event_ids.add(event.event_id)
         detector.add(event)
         batch.append(event)
         if len(batch) >= batch_size:
@@ -50,4 +59,8 @@ def persist_and_detect_events(
 
     findings = detector.finish()
     persist_findings(session, job_id, findings)
-    return AnalysisSummary(persisted_events=persisted, findings=findings)
+    return AnalysisSummary(
+        persisted_events=persisted,
+        findings=findings,
+        duplicate_event_ids=duplicate_event_ids,
+    )

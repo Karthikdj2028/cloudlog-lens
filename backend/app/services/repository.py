@@ -172,6 +172,7 @@ def persist_findings(session: Session, job_id: str, findings: tuple[Finding, ...
                 evidence=[
                     FindingEvidenceRecord(
                         evidence_id=str(uuid4()),
+                        job_id=job_id,
                         event_id=item.event_id,
                         ordinal=ordinal,
                         timestamp=item.timestamp,

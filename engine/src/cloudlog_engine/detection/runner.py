@@ -48,6 +48,7 @@ class DetectionAccumulator:
         self.config = config or DetectionConfig()
         self._groups: dict[tuple[str, str, datetime], _Bucket] = {}
         self._findings: list[Finding] = []
+        self._seen_event_ids: set[str] = set()
         self._result: tuple[Finding, ...] | None = None
 
     def _add(self, rule_id: str, subject: str, start: datetime, event: CanonicalEvent) -> None:
@@ -69,6 +70,9 @@ class DetectionAccumulator:
             raise RuntimeError("cannot add events after detection has been finalized")
         if not isinstance(event, CanonicalEvent):
             raise TypeError("DetectionAccumulator accepts CanonicalEvent instances only")
+        if event.event_id in self._seen_event_ids:
+            raise ValueError(f"duplicate event_id in detection stream: {event.event_id}")
+        self._seen_event_ids.add(event.event_id)
 
         auth_failed = (
             event.auth is not None and event.auth.outcome == AuthOutcome.FAILURE

@@ -20,6 +20,7 @@ class IngestionIssueCode(StrEnum):
     INVALID_TIMESTAMP = "invalid_timestamp"
     INVALID_IP = "invalid_ip"
     INVALID_FIELD = "invalid_field"
+    DUPLICATE_EVENT_ID = "duplicate_event_id"
 
 
 @dataclass(frozen=True, slots=True)

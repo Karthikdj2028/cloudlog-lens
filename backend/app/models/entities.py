@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -39,30 +40,29 @@ class AnalysisJob(Base):
     engine_version: Mapped[str] = mapped_column(String(32), nullable=False, default="0.1.0")
 
     events: Mapped[list[LogEvent]] = relationship(
-        back_populates="job", cascade="all, delete-orphan"
+        back_populates="job", cascade="all, delete-orphan", passive_deletes=True
     )
     findings: Mapped[list[FindingRecord]] = relationship(
-        back_populates="job", cascade="all, delete-orphan"
+        back_populates="job", cascade="all, delete-orphan", passive_deletes=True
     )
     stage_metrics: Mapped[list[JobStageMetric]] = relationship(
-        back_populates="job", cascade="all, delete-orphan"
+        back_populates="job", cascade="all, delete-orphan", passive_deletes=True
     )
 
 
 class LogEvent(Base):
     __tablename__ = "log_events"
     __table_args__ = (
-        UniqueConstraint("job_id", "event_id", name="uq_log_events_job_event"),
         Index("ix_log_events_job_timestamp", "job_id", "timestamp"),
         Index("ix_log_events_job_client_ip_timestamp", "job_id", "client_ip", "timestamp"),
         Index("ix_log_events_job_event_type_timestamp", "job_id", "event_type", "timestamp"),
         Index("ix_log_events_job_http_status", "job_id", "http_status"),
     )
 
-    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     job_id: Mapped[str] = mapped_column(
-        ForeignKey("analysis_jobs.job_id", ondelete="CASCADE"), nullable=False
+        ForeignKey("analysis_jobs.job_id", ondelete="CASCADE"), primary_key=True
     )
+    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -88,10 +88,10 @@ class FindingRecord(Base):
         Index("ix_findings_job_created", "job_id", "created_at"),
     )
 
-    finding_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     job_id: Mapped[str] = mapped_column(
-        ForeignKey("analysis_jobs.job_id", ondelete="CASCADE"), nullable=False
+        ForeignKey("analysis_jobs.job_id", ondelete="CASCADE"), primary_key=True
     )
+    finding_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     rule_id: Mapped[str] = mapped_column(String(128), nullable=False)
     rule_version: Mapped[str] = mapped_column(String(32), nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -106,24 +106,33 @@ class FindingRecord(Base):
 
     job: Mapped[AnalysisJob] = relationship(back_populates="findings")
     evidence: Mapped[list[FindingEvidenceRecord]] = relationship(
-        back_populates="finding", cascade="all, delete-orphan"
+        back_populates="finding", cascade="all, delete-orphan", passive_deletes=True
     )
 
 
 class FindingEvidenceRecord(Base):
     __tablename__ = "finding_evidence"
     __table_args__ = (
-        UniqueConstraint("finding_id", "ordinal", name="uq_finding_evidence_ordinal"),
-        Index("ix_finding_evidence_event", "event_id"),
+        ForeignKeyConstraint(
+            ["job_id", "finding_id"],
+            ["findings.job_id", "findings.finding_id"],
+            ondelete="CASCADE",
+            name="fk_finding_evidence_finding",
+        ),
+        ForeignKeyConstraint(
+            ["job_id", "event_id"],
+            ["log_events.job_id", "log_events.event_id"],
+            ondelete="RESTRICT",
+            name="fk_finding_evidence_event",
+        ),
+        UniqueConstraint("job_id", "finding_id", "ordinal", name="uq_finding_evidence_ordinal"),
+        Index("ix_finding_evidence_job_event", "job_id", "event_id"),
     )
 
     evidence_id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    finding_id: Mapped[str] = mapped_column(
-        ForeignKey("findings.finding_id", ondelete="CASCADE"), nullable=False
-    )
-    event_id: Mapped[str] = mapped_column(
-        ForeignKey("log_events.event_id", ondelete="RESTRICT"), nullable=False
-    )
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    finding_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(36), nullable=False)
     ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

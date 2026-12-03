@@ -216,3 +216,73 @@ def test_repeated_analysis_jobs_do_not_collide_on_finding_ids(session_factory):
         assert job2_findings[0].finding_id == findings_2[0].finding_id
         assert job1_findings[0].evidence[0].event_id == ev_job1.event_id
         assert job2_findings[0].evidence[0].event_id == ev_job2.event_id
+
+
+def test_two_jobs_can_persist_identical_event_and_finding_ids_and_delete_independently(
+    session_factory,
+):
+    from app.models import AnalysisJob, FindingRecord, LogEvent
+
+    timestamp = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    shared_event_id = "50000000-0000-4000-8000-000000000001"
+    ev_job1 = CanonicalEvent(
+        timestamp=timestamp,
+        source=SourceInfo(name="job1.jsonl", format="jsonl"),
+        event_id=shared_event_id,
+        event_type="http.access",
+        client_ip="192.0.2.10",
+        http=HTTPInfo(method="GET", target="/.env", status_code=200),
+    )
+    ev_job2 = CanonicalEvent(
+        timestamp=timestamp,
+        source=SourceInfo(name="job2.jsonl", format="jsonl"),
+        event_id=shared_event_id,
+        event_type="http.access",
+        client_ip="192.0.2.10",
+        http=HTTPInfo(method="GET", target="/.env", status_code=200),
+    )
+    findings_1 = run_detections([ev_job1])
+    findings_2 = run_detections([ev_job2])
+    assert findings_1[0].finding_id == findings_2[0].finding_id
+
+    with session_scope(session_factory) as session:
+        job1 = create_job(session, "job1.jsonl")
+        transition_job(session, job1.job_id, "running")
+        persist_events(session, job1.job_id, [ev_job1])
+        persist_findings(session, job1.job_id, findings_1)
+        transition_job(session, job1.job_id, "succeeded")
+        job1_id = job1.job_id
+
+        job2 = create_job(session, "job2.jsonl")
+        transition_job(session, job2.job_id, "running")
+        persist_events(session, job2.job_id, [ev_job2])
+        persist_findings(session, job2.job_id, findings_2)
+        transition_job(session, job2.job_id, "succeeded")
+        job2_id = job2.job_id
+
+    with session_factory() as session:
+        j1_events = list_job_events(session, job1_id)
+        j2_events = list_job_events(session, job2_id)
+        j1_findings = list_job_findings(session, job1_id)
+        j2_findings = list_job_findings(session, job2_id)
+        assert len(j1_events) == 1 and j1_events[0].event_id == shared_event_id
+        assert len(j2_events) == 1 and j2_events[0].event_id == shared_event_id
+        assert j1_events[0].source_name == "job1.jsonl"
+        assert j2_events[0].source_name == "job2.jsonl"
+        assert len(j1_findings) == 1 and j1_findings[0].evidence[0].job_id == job1_id
+        assert len(j2_findings) == 1 and j2_findings[0].evidence[0].job_id == job2_id
+
+    # Deleting job1 must cascade its rows without affecting job2's identical IDs.
+    with session_scope(session_factory) as session:
+        job1_row = session.get(AnalysisJob, job1_id)
+        assert job1_row is not None
+        session.delete(job1_row)
+
+    with session_factory() as session:
+        assert session.scalars(select(LogEvent).where(LogEvent.job_id == job1_id)).all() == []
+        assert (
+            session.scalars(select(FindingRecord).where(FindingRecord.job_id == job1_id)).all()
+            == []
+        )
+        assert len(list_job_events(session, job2_id)) == 1
+        assert len(list_job_findings(session, job2_id)) == 1

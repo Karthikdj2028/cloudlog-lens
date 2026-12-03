@@ -104,3 +104,108 @@ def test_persist_and_detect_events_handles_same_timestamp_probe_events_without_c
         assert len(findings) == 3
         assert len({f.finding_id for f in findings}) == 3
         assert all(f.rule_id == "web.environment-file-probe" for f in findings)
+
+
+def test_duplicate_event_ids_in_stream_are_skipped_without_inflating_detections(session_factory):
+    timestamp = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    dup_id = "20000000-0000-4000-8000-000000000099"
+    first = CanonicalEvent(
+        timestamp=timestamp,
+        source=SourceInfo(name="dup.jsonl", format="jsonl"),
+        event_id=dup_id,
+        event_type="auth.failure",
+        client_ip="198.51.100.7",
+        user="first_user",
+        auth=AuthenticationInfo(outcome=AuthOutcome.FAILURE, account="first_user"),
+    )
+    second_different_payload = CanonicalEvent(
+        timestamp=timestamp + timedelta(seconds=1),
+        source=SourceInfo(name="dup.jsonl", format="jsonl"),
+        event_id=dup_id,
+        event_type="auth.failure",
+        client_ip="198.51.100.7",
+        user="second_user",
+        auth=AuthenticationInfo(outcome=AuthOutcome.FAILURE, account="second_user"),
+    )
+    with session_scope(session_factory) as session:
+        job = create_job(session, "dup.jsonl")
+        transition_job(session, job.job_id, "running")
+        result = persist_and_detect_events(
+            session,
+            job.job_id,
+            [first, second_different_payload],
+            detection_config=DetectionConfig(failed_login_threshold=2),
+            batch_size=2,
+        )
+        assert result.persisted_events == 1
+        assert result.duplicate_event_ids == 1
+        assert result.findings == ()
+        job_id = job.job_id
+
+    with session_factory() as session:
+        stored = list_job_events(session, job_id)
+        assert len(stored) == 1
+        assert stored[0].user == "first_user"
+
+
+def test_reuploading_same_jsonl_with_duplicates_succeeds_across_two_jobs(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api import routes as api_routes
+    from app.core.database import build_engine, build_session_factory
+    from app.models import Base
+
+    db_path = tmp_path / "upload_test.sqlite"
+    upload_dir = tmp_path / "uploads"
+    test_engine = build_engine(f"sqlite:///{db_path.as_posix()}")
+    Base.metadata.create_all(test_engine)
+    test_factory = build_session_factory(test_engine)
+
+    monkeypatch.setattr(api_routes, "SessionFactory", test_factory)
+    monkeypatch.setattr(api_routes, "UPLOAD_DIR", upload_dir)
+
+    jsonl_payload = (
+        b'{"timestamp":"2026-11-25T10:00:00Z","event_id":"aaaaaaaa-0000-4000-8000-000000000001",'
+        b'"event_type":"http.request","client_ip":"192.0.2.50","http":{"method":"GET","target":"/.env","status_code":404}}\n'
+        b'{"timestamp":"2026-11-25T10:00:01Z","event_id":"aaaaaaaa-0000-4000-8000-000000000001",'
+        b'"event_type":"http.request","client_ip":"192.0.2.50","http":{"method":"GET","target":"/.env","status_code":200}}\n'
+    )
+
+    try:
+        from app.main import app
+
+        client = TestClient(app, raise_server_exceptions=True)
+        # Bypass lifespan DB migration since test_engine already initialized schema.
+        resp1 = client.post(
+            "/api/v1/jobs/upload?format=jsonl",
+            files={"file": ("probe.jsonl", jsonl_payload, "application/x-ndjson")},
+        )
+        assert resp1.status_code == 202
+        job1_id = resp1.json()["job_id"]
+
+        resp2 = client.post(
+            "/api/v1/jobs/upload?format=jsonl",
+            files={"file": ("probe.jsonl", jsonl_payload, "application/x-ndjson")},
+        )
+        assert resp2.status_code == 202
+        job2_id = resp2.json()["job_id"]
+
+        job1 = client.get(f"/api/v1/jobs/{job1_id}").json()
+        job2 = client.get(f"/api/v1/jobs/{job2_id}").json()
+        assert job1["status"] == "succeeded"
+        assert job2["status"] == "succeeded"
+        assert job1["input_records"] == 2
+        assert job1["parsed_events"] == 1
+        assert job1["issue_count"] == 1
+        assert job1["finding_count"] == 1
+        assert job2["parsed_events"] == 1
+        assert job2["issue_count"] == 1
+        assert job2["finding_count"] == 1
+
+        summary = client.get("/api/v1/dashboard/summary").json()
+        assert summary["total_jobs"] == 2
+        assert summary["completed_jobs"] == 2
+        assert summary["total_events"] == 2
+        assert summary["total_findings"] == 2
+    finally:
+        test_engine.dispose()

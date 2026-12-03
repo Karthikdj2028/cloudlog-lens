@@ -39,3 +39,10 @@ Parser adapters should create canonical events, then apply configured redaction 
 ## Compatibility
 
 Changes to field meaning or serialization require a schema version decision and regression tests. Additive optional fields may remain within the same major schema version only when they do not change existing field semantics.
+
+## Job-scoped identity and duplicate policy (M5.1)
+
+- **Identity scope**: `event_id` and `finding_id` are unique within an analysis job (`(job_id, event_id)` and `(job_id, finding_id)`), not globally across jobs.
+- **Explicit JSONL `event_id`**: `JSONLinesParser` preserves explicit `event_id` values from JSONL input without rewriting or namespacing; `CanonicalEvent` generates a UUIDv4 when omitted.
+- **Duplicate `event_id` within a job**: During analysis ingestion, the first occurrence of an `event_id` is accepted and subsequent occurrences within the same job are skipped, incrementing `issue_count` (`IngestionIssueCode.DUPLICATE_EVENT_ID`) without replacing the first record or feeding duplicates into detection.
+- **Engine boundary**: `DetectionAccumulator.add()` enforces uniqueness by raising `ValueError` if a duplicate `event_id` is passed directly.

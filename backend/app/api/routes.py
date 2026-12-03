@@ -139,7 +139,14 @@ def _process_upload(job_id: str, path: str, parser_name: str) -> None:
 
             job = session.get(AnalysisJob, job_id)
             job.input_records = input_records
-            job.issue_count = issue_count
+            job.issue_count = issue_count + summary.duplicate_event_ids
+            if summary.duplicate_event_ids:
+                logger.warning(
+                    "Analysis job %s skipped %d duplicate event_id records "
+                    "(code=duplicate_event_id)",
+                    job_id,
+                    summary.duplicate_event_ids,
+                )
 
             record_stage_metric(
                 session,

@@ -425,7 +425,7 @@ function App() {
                 </div>
                 {visibleFindings.length === 0 ? <EmptyState icon="⬡" title="No matching findings" detail={findings.length ? 'Try changing your search or severity filter.' : 'Import logs and run an analysis to discover security signals.'} /> : (
                   <div className="finding-list">
-                    {visibleFindings.map((finding) => <article className="finding-card" key={finding.finding_id}>
+                    {visibleFindings.map((finding) => <article className="finding-card" key={`${finding.job_id}:${finding.finding_id}`}>
                       <div className="finding-top"><Severity value={finding.severity} /><span className="rule-id">{finding.rule_id} · v{finding.rule_version}</span><span className="finding-date">{formatDate(finding.window_start)}</span></div>
                       <h3>{finding.title}</h3><p>{finding.description}</p>
                       <div className="finding-meta"><span>Subject <strong>{finding.subject}</strong></span><span>Threshold <strong>{finding.threshold}</strong></span><span>Observed <strong>{finding.observed_value}</strong></span><span>Evidence <strong>{finding.evidence.length} events</strong></span></div>

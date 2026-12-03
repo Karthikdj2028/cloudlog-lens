@@ -277,3 +277,32 @@ def test_duplicate_evidence_event_is_not_duplicated_in_finding():
     accumulator._add("http.server_error_burst", "ip=192.0.2.10", BASE, event)
     (f,) = [f for f in accumulator.finish() if f.rule_id == "http.server_error_burst"]
     assert len(f.evidence) == 1
+
+
+@pytest.mark.parametrize(
+    "event_factory",
+    [
+        lambda: make_event(
+            1,
+            event_type="auth.failure",
+            status=None,
+            auth=AuthenticationInfo(outcome=AuthOutcome.FAILURE, account="alice"),
+        ),
+        lambda: make_event(1, status=500),
+        lambda: make_event(1, status=200),
+        lambda: make_event(1, target="/.env"),
+    ],
+)
+def test_accumulator_rejects_duplicate_event_id_across_all_rules(event_factory):
+    detector = DetectionAccumulator(
+        DetectionConfig(
+            failed_login_threshold=1,
+            server_error_threshold=1,
+            request_rate_threshold=1,
+        )
+    )
+    detector.add(event_factory())
+    with pytest.raises(ValueError, match="duplicate event_id"):
+        detector.add(event_factory())
+    with pytest.raises(ValueError, match="duplicate event_id"):
+        run_detections([event_factory(), event_factory()])

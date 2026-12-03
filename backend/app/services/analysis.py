@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from cloudlog_engine.detection import DetectionAccumulator, DetectionConfig, Finding
+from cloudlog_engine.ingestion import IngestionIssue, IngestionIssueCode, ParseResult
 from cloudlog_engine.schema.events import CanonicalEvent
 from sqlalchemy.orm import Session
 
@@ -22,16 +23,17 @@ class AnalysisSummary:
 def persist_and_detect_events(
     session: Session,
     job_id: str,
-    events: Iterable[CanonicalEvent],
+    events: Iterable[CanonicalEvent | ParseResult],
     *,
     detection_config: DetectionConfig | None = None,
     batch_size: int = 500,
+    on_issue: Callable[[IngestionIssue], None] | None = None,
 ) -> AnalysisSummary:
     """Persist and detect a one-pass stream using bounded event batches.
 
     The caller owns the surrounding transaction. Detection aggregation retains
     bounded group state and bounded evidence; this function never materializes
-    the complete event stream.
+    the complete event stream or an unbounded issue list.
     """
     if isinstance(batch_size, bool) or not 1 <= batch_size <= 5000:
         raise ValueError("batch_size must be between 1 and 5000")
@@ -41,11 +43,35 @@ def persist_and_detect_events(
     batch: list[CanonicalEvent] = []
     persisted = 0
     duplicate_event_ids = 0
-    for event in events:
-        if not isinstance(event, CanonicalEvent):
-            raise TypeError("events must contain CanonicalEvent instances")
+    for item in events:
+        if isinstance(item, ParseResult):
+            if item.issue is not None:
+                if on_issue is not None:
+                    on_issue(item.issue)
+                continue
+            if item.event is None:
+                continue
+            event = item.event
+            line_number = item.line_number
+            byte_offset = item.byte_offset
+        elif isinstance(item, CanonicalEvent):
+            event = item
+            line_number = None
+            byte_offset = None
+        else:
+            raise TypeError("events must contain CanonicalEvent or ParseResult instances")
+
         if event.event_id in seen_event_ids:
             duplicate_event_ids += 1
+            if on_issue is not None:
+                on_issue(
+                    IngestionIssue(
+                        code=IngestionIssueCode.DUPLICATE_EVENT_ID,
+                        message="Duplicate event_id skipped within job",
+                        line_number=line_number,
+                        byte_offset=byte_offset,
+                    )
+                )
             continue
         seen_event_ids.add(event.event_id)
         detector.add(event)

@@ -209,3 +209,103 @@ def test_reuploading_same_jsonl_with_duplicates_succeeds_across_two_jobs(tmp_pat
         assert summary["total_findings"] == 2
     finally:
         test_engine.dispose()
+
+
+def test_duplicate_event_ids_emit_structured_ingestion_issue_with_source_coordinates(
+    session_factory,
+):
+    from io import BytesIO
+
+    from cloudlog_engine.ingestion import IngestionIssue, IngestionIssueCode, parse_stream
+    from cloudlog_engine.parsers import JSONLinesParser
+
+    raw_jsonl = (
+        b'{"timestamp":"2026-11-25T10:00:00Z","event_id":"aaaaaaaa-0000-4000-8000-000000000010",'
+        b'"event_type":"auth.failure","user":"first","auth":{"outcome":"failure","account":"first"}}\n'
+        b'{"timestamp":"2026-11-25T10:00:01Z","event_id":"aaaaaaaa-0000-4000-8000-000000000010",'
+        b'"event_type":"auth.failure","user":"second","auth":{"outcome":"failure","account":"second"}}\n'
+        b"not-valid-json\n"
+    )
+    second_line_offset = raw_jsonl.index(b"\n") + 1
+    third_line_offset = raw_jsonl.index(b"not-valid-json")
+
+    issues: list[IngestionIssue] = []
+    parser = JSONLinesParser(source_name="dup-coords.jsonl")
+    with session_scope(session_factory) as session:
+        job = create_job(session, "dup-coords.jsonl")
+        transition_job(session, job.job_id, "running")
+        summary = persist_and_detect_events(
+            session,
+            job.job_id,
+            parse_stream(BytesIO(raw_jsonl), parser),
+            detection_config=DetectionConfig(failed_login_threshold=2),
+            on_issue=issues.append,
+        )
+        job_id = job.job_id
+
+    assert summary.persisted_events == 1
+    assert summary.duplicate_event_ids == 1
+    assert summary.findings == ()
+    assert len(issues) == 2
+    assert issues[0].code == IngestionIssueCode.DUPLICATE_EVENT_ID
+    assert issues[0].line_number == 2
+    assert issues[0].byte_offset == second_line_offset
+    assert issues[1].code == IngestionIssueCode.INVALID_JSON
+    assert issues[1].line_number == 3
+    assert issues[1].byte_offset == third_line_offset
+
+    with session_factory() as session:
+        stored = list_job_events(session, job_id)
+        assert len(stored) == 1
+        assert stored[0].user == "first"
+
+
+def test_direct_canonical_event_duplicates_do_not_fabricate_source_coordinates(session_factory):
+    from cloudlog_engine.ingestion import IngestionIssue, IngestionIssueCode
+
+    timestamp = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    dup_id = "aaaaaaaa-0000-4000-8000-000000000020"
+    first = CanonicalEvent(
+        timestamp=timestamp,
+        source=SourceInfo(name="direct", format="test"),
+        event_id=dup_id,
+        event_type="auth.failure",
+        client_ip="198.51.100.7",
+        user="first",
+        auth=AuthenticationInfo(outcome=AuthOutcome.FAILURE, account="first"),
+    )
+    second = CanonicalEvent(
+        timestamp=timestamp + timedelta(seconds=1),
+        source=SourceInfo(name="direct", format="test"),
+        event_id=dup_id,
+        event_type="auth.failure",
+        client_ip="198.51.100.7",
+        user="second",
+        auth=AuthenticationInfo(outcome=AuthOutcome.FAILURE, account="second"),
+    )
+
+    issues: list[IngestionIssue] = []
+    with session_scope(session_factory) as session:
+        job = create_job(session, "direct.log")
+        transition_job(session, job.job_id, "running")
+        summary = persist_and_detect_events(
+            session,
+            job.job_id,
+            [first, second],
+            detection_config=DetectionConfig(failed_login_threshold=2),
+            on_issue=issues.append,
+        )
+        job_id = job.job_id
+
+    assert summary.persisted_events == 1
+    assert summary.duplicate_event_ids == 1
+    assert summary.findings == ()
+    assert len(issues) == 1
+    assert issues[0].code == IngestionIssueCode.DUPLICATE_EVENT_ID
+    assert issues[0].line_number is None
+    assert issues[0].byte_offset is None
+
+    with session_factory() as session:
+        stored = list_job_events(session, job_id)
+        assert len(stored) == 1
+        assert stored[0].user == "first"

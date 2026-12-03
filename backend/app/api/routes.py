@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+from cloudlog_engine.ingestion import IngestionIssue
 from cloudlog_engine.ingestion.pipeline import parse_stream
 from cloudlog_engine.parsers import (
     ApacheCombinedParser,
@@ -118,28 +119,30 @@ def _process_upload(job_id: str, path: str, parser_name: str) -> None:
         with session_scope(SessionFactory) as session:
             transition_job(session, job_id, "running")
 
-            def events():
-                nonlocal input_records, issue_count
+            def stream_results():
+                nonlocal input_records
                 with source_path.open("rb") as stream:
                     for result in parse_stream(stream, parser):
                         input_records += 1
-                        if result.issue is not None:
-                            issue_count += 1
-                        if result.event is not None:
-                            yield result.event
+                        yield result
+
+            def record_issue(_issue: IngestionIssue) -> None:
+                nonlocal issue_count
+                issue_count += 1
 
             analysis_started = datetime.now(UTC)
             summary = persist_and_detect_events(
                 session,
                 job_id,
-                events(),
+                stream_results(),
                 batch_size=500,
+                on_issue=record_issue,
             )
             elapsed = (datetime.now(UTC) - analysis_started).total_seconds()
 
             job = session.get(AnalysisJob, job_id)
             job.input_records = input_records
-            job.issue_count = issue_count + summary.duplicate_event_ids
+            job.issue_count = issue_count
             if summary.duplicate_event_ids:
                 logger.warning(
                     "Analysis job %s skipped %d duplicate event_id records "

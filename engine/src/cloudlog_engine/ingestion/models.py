@@ -46,16 +46,16 @@ class IngestionIssue:
 
     code: IngestionIssueCode
     message: str
-    line_number: int
-    byte_offset: int
+    line_number: int | None = None
+    byte_offset: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "code", IngestionIssueCode(self.code))
         if not self.message or len(self.message) > 256 or "\x00" in self.message:
             raise ValueError("issue message must contain 1-256 safe characters")
-        if self.line_number < 1:
+        if self.line_number is not None and self.line_number < 1:
             raise ValueError("line_number must be positive")
-        if self.byte_offset < 0:
+        if self.byte_offset is not None and self.byte_offset < 0:
             raise ValueError("byte_offset cannot be negative")
 
 

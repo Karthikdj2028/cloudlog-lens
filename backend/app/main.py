@@ -7,11 +7,13 @@ from logging.config import dictConfig
 
 from alembic import command
 from alembic.config import Config
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router
-from app.core.config import DATA_DIR, DATABASE_URL, ROOT_DIR
+from app.core.config import DATA_DIR, DATABASE_URL, FRONTEND_DIST_DIR, ROOT_DIR
 from app.main_state import engine
 
 dictConfig(
@@ -56,3 +58,29 @@ app.add_middleware(
 )
 
 app.include_router(router, prefix="/api/v1")
+
+
+def _mount_frontend(application: FastAPI) -> None:
+    """Serve the built React frontend from the same origin when available."""
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if not index_file.is_file():
+        return
+
+    assets_dir = FRONTEND_DIST_DIR / "assets"
+    if assets_dir.is_dir():
+        application.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    dist_root = FRONTEND_DIST_DIR.resolve()
+
+    @application.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        if full_path:
+            candidate = (dist_root / full_path).resolve()
+            if candidate.is_relative_to(dist_root) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_file)
+
+
+_mount_frontend(app)

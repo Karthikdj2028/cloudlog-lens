@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import os
 from contextlib import asynccontextmanager
 from logging.config import dictConfig
 
@@ -145,14 +146,20 @@ def create_app(
                 return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
             return await call_next(request)
 
+    configured_origins = os.getenv("CLOUDLOG_CORS_ORIGINS", "")
+    allowed_origins = [
+        origin.strip().rstrip("/")
+        for origin in configured_origins.split(",")
+        if origin.strip()
+    ] or [
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5174",
+        "http://localhost:5173",
+        "http://localhost:5174",
+    ]
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://127.0.0.1:5174",
-            "http://localhost:5173",
-            "http://localhost:5174",
-        ],
+        allow_origins=allowed_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST"],
         allow_headers=["*"],

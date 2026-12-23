@@ -91,7 +91,10 @@ export interface ApiTransport {
   uploadLog(file: File, format: LogFormat): Promise<UploadResponse>;
 }
 
-const BROWSER_API_BASE = '/api/v1';
+const BROWSER_API_BASE = (
+  (import.meta as ImportMeta & { env: { VITE_API_BASE_URL?: string } }).env.VITE_API_BASE_URL?.trim() ||
+  '/api/v1'
+).replace(/\/+$/, '');
 
 async function parseJsonResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
